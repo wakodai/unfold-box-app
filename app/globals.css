@@ -1,0 +1,32 @@
+@import "tailwindcss";
+
+:root {
+  --background: #f0f8ff;
+  --foreground: #1a1a2e;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: 'Hiragino Maru Gothic ProN', 'BIZ UDGothic', 'Rounded Mplus 1c', Arial, sans-serif;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  overflow: hidden;
+  height: 100dvh;
+  width: 100vw;
+}
+
+button {
+  touch-action: manipulation;
+  cursor: pointer;
+}
+
+input[type="range"] {
+  touch-action: pan-x;
+}
