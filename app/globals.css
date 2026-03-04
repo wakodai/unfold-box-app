@@ -30,3 +30,65 @@ button {
 input[type="range"] {
   touch-action: pan-x;
 }
+
+.size-slider,
+.progress-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 1.1rem;
+  background: transparent;
+  cursor: pointer;
+}
+
+.size-slider::-webkit-slider-runnable-track,
+.progress-slider::-webkit-slider-runnable-track {
+  height: 0.45rem;
+  border-radius: 9999px;
+}
+
+.size-slider::-moz-range-track,
+.progress-slider::-moz-range-track {
+  height: 0.45rem;
+  border-radius: 9999px;
+  border: 0;
+}
+
+.size-slider::-webkit-slider-runnable-track {
+  background: #cbd5e1;
+}
+
+.size-slider::-moz-range-track {
+  background: #cbd5e1;
+}
+
+.progress-slider::-webkit-slider-runnable-track {
+  background: #fdba74;
+}
+
+.progress-slider::-moz-range-track {
+  background: #fdba74;
+}
+
+.size-slider::-webkit-slider-thumb,
+.progress-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 1rem;
+  height: 1rem;
+  margin-top: -0.275rem;
+  border-radius: 9999px;
+  border: 2px solid #ffffff;
+  background: var(--slider-color, #3b82f6);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
+}
+
+.size-slider::-moz-range-thumb,
+.progress-slider::-moz-range-thumb {
+  width: 1rem;
+  height: 1rem;
+  border-radius: 9999px;
+  border: 2px solid #ffffff;
+  background: var(--slider-color, #3b82f6);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
+}

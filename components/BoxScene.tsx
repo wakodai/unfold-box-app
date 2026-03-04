@@ -1,7 +1,15 @@
 "use client";
 
-import { useMemo, useRef, useEffect } from "react";
-import { Canvas, useFrame } from "@react-three/fiber";
+import {
+  useMemo,
+  useRef,
+  useEffect,
+  useCallback,
+  useState,
+  type MutableRefObject,
+  type ReactNode,
+} from "react";
+import { Canvas, useFrame, type ThreeEvent } from "@react-three/fiber";
 import { OrbitControls, Text } from "@react-three/drei";
 import * as THREE from "three";
 
@@ -33,6 +41,8 @@ const FACE_COLORS = {
 } as const;
 
 type FaceName = keyof typeof FACE_COLORS;
+type InteractiveFaceName = Exclude<FaceName, "bottom">;
+type HingeEdge = "top" | "bottom" | "left" | "right";
 
 const FACE_LABELS: Record<FaceName, string> = {
   front: "まえ",
@@ -43,16 +53,218 @@ const FACE_LABELS: Record<FaceName, string> = {
   right: "みぎ",
 };
 
+const ALL_FACES = ["bottom", "front", "back", "left", "right", "top"] as const;
+const INTERACTIVE_FACES = ["front", "back", "left", "right", "top"] as const;
+const HINGE_EDGES = ["top", "bottom", "left", "right"] as const;
+
+const FACE_INDEX: Record<FaceName, number> = {
+  bottom: 0,
+  front: 1,
+  back: 2,
+  left: 3,
+  right: 4,
+  top: 5,
+};
+
+// 立方体を閉じた状態での面隣接（faceのedgeがどの面につながるか）
+const ADJACENCY: Record<FaceName, Record<HingeEdge, FaceName>> = {
+  bottom: {
+    top: "front",
+    bottom: "back",
+    left: "left",
+    right: "right",
+  },
+  front: {
+    top: "top",
+    bottom: "bottom",
+    left: "left",
+    right: "right",
+  },
+  back: {
+    top: "top",
+    bottom: "bottom",
+    left: "right",
+    right: "left",
+  },
+  left: {
+    top: "top",
+    bottom: "bottom",
+    left: "back",
+    right: "front",
+  },
+  right: {
+    top: "top",
+    bottom: "bottom",
+    left: "front",
+    right: "back",
+  },
+  top: {
+    top: "back",
+    bottom: "front",
+    left: "left",
+    right: "right",
+  },
+};
+
+const DEFAULT_FACE_EDGES: Record<InteractiveFaceName, HingeEdge> = {
+  front: "bottom",
+  back: "bottom",
+  left: "bottom",
+  right: "bottom",
+  top: "top",
+};
+
+type EdgeMap = Record<InteractiveFaceName, HingeEdge>;
+
+type FacePose = {
+  planeSize: [number, number];
+  position: [number, number, number];
+  rotation: [number, number, number];
+};
+
+type FaceMotion = {
+  progress: number;
+  from: number;
+  to: number;
+  startTime: number;
+  active: boolean;
+};
+
+type LinkBasis = {
+  parent: FaceName;
+  foldMatrix: THREE.Matrix4;
+  pivot: THREE.Vector3;
+  axis: THREE.Vector3;
+  openAngle: number;
+};
+
+const disableRaycast: THREE.Object3D["raycast"] = () => {};
+
+function clamp01(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+function getAverageProgress(faceStates: Record<InteractiveFaceName, FaceMotion>): number {
+  let sum = 0;
+  for (const face of INTERACTIVE_FACES) {
+    sum += faceStates[face].progress;
+  }
+  return sum / INTERACTIVE_FACES.length;
+}
+
+function createInitialFaceStates(initialProgress: number): Record<InteractiveFaceName, FaceMotion> {
+  const p = clamp01(initialProgress);
+  return {
+    front: { progress: p, from: p, to: p, startTime: 0, active: false },
+    back: { progress: p, from: p, to: p, startTime: 0, active: false },
+    left: { progress: p, from: p, to: p, startTime: 0, active: false },
+    right: { progress: p, from: p, to: p, startTime: 0, active: false },
+    top: { progress: p, from: p, to: p, startTime: 0, active: false },
+  };
+}
+
+function buildChildrenMap(edgeMap: EdgeMap): Record<FaceName, FaceName[]> {
+  const children: Record<FaceName, FaceName[]> = {
+    bottom: [],
+    front: [],
+    back: [],
+    left: [],
+    right: [],
+    top: [],
+  };
+
+  for (const face of INTERACTIVE_FACES) {
+    const parent = ADJACENCY[face][edgeMap[face]];
+    children[parent].push(face);
+  }
+
+  for (const face of ALL_FACES) {
+    children[face].sort((a, b) => FACE_INDEX[a] - FACE_INDEX[b]);
+  }
+
+  return children;
+}
+
+function hasCycle(edgeMap: EdgeMap): boolean {
+  for (const start of INTERACTIVE_FACES) {
+    const seen = new Set<FaceName>();
+    let current: FaceName = start;
+
+    while (current !== "bottom") {
+      if (seen.has(current)) {
+        return true;
+      }
+      seen.add(current);
+      current = ADJACENCY[current][edgeMap[current]];
+    }
+  }
+
+  return false;
+}
+
+function getOppositeEdgeFromUv(uv: THREE.Vector2): HingeEdge {
+  const x = uv.x - 0.5;
+  const y = uv.y - 0.5;
+
+  if (Math.abs(x) > Math.abs(y)) {
+    return x >= 0 ? "left" : "right";
+  }
+  return y >= 0 ? "bottom" : "top";
+}
+
+function getEdgeLocalInfo(size: [number, number], edge: HingeEdge) {
+  const [sx, sy] = size;
+
+  switch (edge) {
+    case "top":
+      return {
+        center: new THREE.Vector3(0, sy / 2, 0),
+        axis: new THREE.Vector3(1, 0, 0),
+      };
+    case "bottom":
+      return {
+        center: new THREE.Vector3(0, -sy / 2, 0),
+        axis: new THREE.Vector3(1, 0, 0),
+      };
+    case "left":
+      return {
+        center: new THREE.Vector3(-sx / 2, 0, 0),
+        axis: new THREE.Vector3(0, 1, 0),
+      };
+    case "right":
+      return {
+        center: new THREE.Vector3(sx / 2, 0, 0),
+        axis: new THREE.Vector3(0, 1, 0),
+      };
+  }
+}
+
+function createPoseMatrix(position: [number, number, number], rotation: [number, number, number]) {
+  const matrix = new THREE.Matrix4();
+  const quaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(...rotation));
+  matrix.compose(new THREE.Vector3(...position), quaternion, new THREE.Vector3(1, 1, 1));
+  return matrix;
+}
+
+function computeOpenAngle(foldMatrix: THREE.Matrix4, axisInParent: THREE.Vector3) {
+  const foldedNormal = new THREE.Vector3(0, 0, 1).transformDirection(foldMatrix).normalize();
+  const plus = foldedNormal.clone().applyAxisAngle(axisInParent, Math.PI / 2);
+  const minus = foldedNormal.clone().applyAxisAngle(axisInParent, -Math.PI / 2);
+
+  // 親面ローカルの法線(+Z)に近づく向きを「開く向き」とする
+  return plus.z >= minus.z ? Math.PI / 2 : -Math.PI / 2;
+}
+
 function BoxFace({
   name,
   planeSize,
-  position = [0, 0, 0],
   showLabels,
+  onClick,
 }: {
   name: FaceName;
   planeSize: [number, number];
-  position?: [number, number, number];
   showLabels: boolean;
+  onClick?: (event: ThreeEvent<MouseEvent>) => void;
 }) {
   const [sx, sy] = planeSize;
 
@@ -71,8 +283,8 @@ function BoxFace({
   const fontSize = Math.min(sx, sy) * 0.2;
 
   return (
-    <group position={position}>
-      <mesh geometry={planeGeo}>
+    <group>
+      <mesh geometry={planeGeo} onClick={onClick}>
         <meshStandardMaterial
           color={color}
           side={THREE.DoubleSide}
@@ -80,7 +292,7 @@ function BoxFace({
           opacity={0.88}
         />
       </mesh>
-      <lineSegments geometry={edgesGeo}>
+      <lineSegments geometry={edgesGeo} raycast={disableRaycast}>
         <lineBasicMaterial color="#222" linewidth={2} />
       </lineSegments>
       {showLabels && (
@@ -92,6 +304,7 @@ function BoxFace({
           anchorY="middle"
           outlineWidth={fontSize * 0.05}
           outlineColor="white"
+          raycast={disableRaycast}
         >
           {label}
         </Text>
@@ -106,7 +319,7 @@ function SolidEdgeLabels({
   progressRef,
 }: {
   dims: BoxDimensions;
-  progressRef: React.MutableRefObject<number>;
+  progressRef: MutableRefObject<number>;
 }) {
   const groupRef = useRef<THREE.Group>(null);
   useFrame(() => {
@@ -161,7 +374,7 @@ function NetEdgeLabels({
   progressRef,
 }: {
   dims: BoxDimensions;
-  progressRef: React.MutableRefObject<number>;
+  progressRef: MutableRefObject<number>;
 }) {
   const groupRef = useRef<THREE.Group>(null);
   useFrame(() => {
@@ -224,7 +437,6 @@ function easeInOut(t: number): number {
 
 const ANIM_DURATION = 1000; // ms
 
-// ── Scene: 面ごとの独立補間ではなく、ヒンジ角だけを更新する ───────────────
 function Scene({
   dimensions,
   targetProgress,
@@ -235,66 +447,303 @@ function Scene({
 }: BoxSceneProps) {
   const { width: w, height: h, depth: d } = dimensions;
 
-  const frontHingeRef = useRef<THREE.Group>(null);
-  const backHingeRef = useRef<THREE.Group>(null);
-  const leftHingeRef = useRef<THREE.Group>(null);
-  const rightHingeRef = useRef<THREE.Group>(null);
-  const topHingeRef = useRef<THREE.Group>(null);
+  const facePoses = useMemo<Record<FaceName, FacePose>>(
+    () => ({
+      bottom: {
+        planeSize: [w, d],
+        position: [0, -h / 2, 0],
+        rotation: [Math.PI / 2, 0, 0],
+      },
+      front: {
+        planeSize: [w, h],
+        position: [0, 0, d / 2],
+        rotation: [0, 0, 0],
+      },
+      back: {
+        planeSize: [w, h],
+        position: [0, 0, -d / 2],
+        rotation: [0, Math.PI, 0],
+      },
+      left: {
+        planeSize: [d, h],
+        position: [-w / 2, 0, 0],
+        rotation: [0, -Math.PI / 2, 0],
+      },
+      right: {
+        planeSize: [d, h],
+        position: [w / 2, 0, 0],
+        rotation: [0, Math.PI / 2, 0],
+      },
+      top: {
+        planeSize: [w, d],
+        position: [0, h / 2, 0],
+        rotation: [-Math.PI / 2, 0, 0],
+      },
+    }),
+    [w, h, d]
+  );
 
-  const progressRef = useRef(targetProgress);
-  const animState = useRef({
-    from: targetProgress,
-    to: targetProgress,
-    startTime: 0,
-    active: false,
-  });
+  const closedMatrices = useMemo<Record<FaceName, THREE.Matrix4>>(() => {
+    return {
+      bottom: createPoseMatrix(facePoses.bottom.position, facePoses.bottom.rotation),
+      front: createPoseMatrix(facePoses.front.position, facePoses.front.rotation),
+      back: createPoseMatrix(facePoses.back.position, facePoses.back.rotation),
+      left: createPoseMatrix(facePoses.left.position, facePoses.left.rotation),
+      right: createPoseMatrix(facePoses.right.position, facePoses.right.rotation),
+      top: createPoseMatrix(facePoses.top.position, facePoses.top.rotation),
+    };
+  }, [facePoses]);
 
-  useEffect(() => {
-    if (manualProgress == null) {
-      if (Math.abs(progressRef.current - targetProgress) < 1e-6) return;
-      animState.current = {
-        from: progressRef.current,
-        to: targetProgress,
-        startTime: performance.now(),
-        active: true,
-      };
-      onProgressChange(progressRef.current, true);
-    }
-  }, [onProgressChange, targetProgress, manualProgress]);
+  const linkBases = useMemo<Record<InteractiveFaceName, Record<HingeEdge, LinkBasis>>>(() => {
+    const bases = {
+      front: {} as Record<HingeEdge, LinkBasis>,
+      back: {} as Record<HingeEdge, LinkBasis>,
+      left: {} as Record<HingeEdge, LinkBasis>,
+      right: {} as Record<HingeEdge, LinkBasis>,
+      top: {} as Record<HingeEdge, LinkBasis>,
+    };
 
-  useEffect(() => {
-    if (manualProgress != null) {
-      progressRef.current = manualProgress;
-      animState.current.active = false;
-    }
-  }, [manualProgress]);
+    for (const face of INTERACTIVE_FACES) {
+      for (const edge of HINGE_EDGES) {
+        const parent = ADJACENCY[face][edge];
+        const foldMatrix = new THREE.Matrix4()
+          .copy(closedMatrices[parent])
+          .invert()
+          .multiply(closedMatrices[face]);
 
-  useFrame(() => {
-    if (animState.current.active) {
-      const elapsed = performance.now() - animState.current.startTime;
-      const t = Math.min(elapsed / ANIM_DURATION, 1);
-      const p =
-        animState.current.from +
-        (animState.current.to - animState.current.from) * easeInOut(t);
-      progressRef.current = p;
+        const edgeInfo = getEdgeLocalInfo(facePoses[face].planeSize, edge);
+        const pivot = edgeInfo.center.clone().applyMatrix4(foldMatrix);
+        const axis = edgeInfo.axis.clone().transformDirection(foldMatrix).normalize();
+        const openAngle = computeOpenAngle(foldMatrix, axis);
 
-      if (t >= 1) {
-        progressRef.current = animState.current.to;
-        animState.current.active = false;
-        onProgressChange(animState.current.to, false);
+        bases[face][edge] = {
+          parent,
+          foldMatrix,
+          pivot,
+          axis,
+          openAngle,
+        };
       }
     }
 
-    // p=0: 立体, p=1: 展開図（bottom固定）
-    const p = progressRef.current;
-    const quarterTurn = (Math.PI / 2) * p;
+    return bases;
+  }, [closedMatrices, facePoses]);
 
-    if (frontHingeRef.current) frontHingeRef.current.rotation.x = quarterTurn;
-    if (backHingeRef.current) backHingeRef.current.rotation.x = -quarterTurn;
-    if (leftHingeRef.current) leftHingeRef.current.rotation.z = quarterTurn;
-    if (rightHingeRef.current) rightHingeRef.current.rotation.z = -quarterTurn;
-    if (topHingeRef.current) topHingeRef.current.rotation.x = (-Math.PI / 2) * (1 - p);
+  const [edgeMap, setEdgeMap] = useState<EdgeMap>({ ...DEFAULT_FACE_EDGES });
+  const edgeMapRef = useRef<EdgeMap>({ ...DEFAULT_FACE_EDGES });
+
+  useEffect(() => {
+    edgeMapRef.current = edgeMap;
+  }, [edgeMap]);
+
+  const childrenMap = useMemo(() => buildChildrenMap(edgeMap), [edgeMap]);
+
+  const faceGroupRefs = useRef<Record<FaceName, THREE.Group | null>>({
+    bottom: null,
+    front: null,
+    back: null,
+    left: null,
+    right: null,
+    top: null,
   });
+
+  const faceStatesRef = useRef(createInitialFaceStates(targetProgress));
+  const progressRef = useRef(clamp01(targetProgress));
+  const lastReportedRef = useRef({ progress: clamp01(targetProgress), isAnimating: false });
+
+  const tempMatricesRef = useRef({
+    pivot: new THREE.Matrix4(),
+    rotate: new THREE.Matrix4(),
+    unpivot: new THREE.Matrix4(),
+    local: new THREE.Matrix4(),
+  });
+
+  const reportProgress = useCallback(
+    (progress: number, isAnimating: boolean) => {
+      const p = clamp01(progress);
+      const prev = lastReportedRef.current;
+      if (Math.abs(prev.progress - p) < 1e-4 && prev.isAnimating === isAnimating) {
+        return;
+      }
+      lastReportedRef.current = { progress: p, isAnimating };
+      onProgressChange(p, isAnimating);
+    },
+    [onProgressChange]
+  );
+
+  const updateAllFaces = useCallback(
+    (nextProgress: number, animate: boolean) => {
+      const p = clamp01(nextProgress);
+      const now = performance.now();
+      const faceStates = faceStatesRef.current;
+
+      let hasAnimatingFace = false;
+      for (const face of INTERACTIVE_FACES) {
+        const state = faceStates[face];
+
+        if (animate && Math.abs(state.progress - p) > 1e-5) {
+          state.from = state.progress;
+          state.to = p;
+          state.startTime = now;
+          state.active = true;
+          hasAnimatingFace = true;
+          continue;
+        }
+
+        state.progress = p;
+        state.from = p;
+        state.to = p;
+        state.active = false;
+      }
+
+      progressRef.current = getAverageProgress(faceStates);
+      reportProgress(progressRef.current, hasAnimatingFace);
+    },
+    [reportProgress]
+  );
+
+  useEffect(() => {
+    if (manualProgress == null) return;
+    updateAllFaces(manualProgress, false);
+  }, [manualProgress, updateAllFaces]);
+
+  useEffect(() => {
+    if (manualProgress != null) return;
+    updateAllFaces(targetProgress, true);
+  }, [targetProgress, manualProgress, updateAllFaces]);
+
+  const tryUpdateEdge = useCallback((face: InteractiveFaceName, nextEdge: HingeEdge) => {
+    setEdgeMap((prev) => {
+      if (prev[face] === nextEdge) {
+        return prev;
+      }
+
+      const next = {
+        ...prev,
+        [face]: nextEdge,
+      };
+
+      if (hasCycle(next)) {
+        return prev;
+      }
+
+      edgeMapRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleFaceClick = useCallback(
+    (face: InteractiveFaceName, event: ThreeEvent<MouseEvent>) => {
+      event.stopPropagation();
+
+      const state = faceStatesRef.current[face];
+      const isOpen = state.active ? state.to > 0.5 : state.progress > 0.5;
+
+      if (!isOpen) {
+        if (event.uv) {
+          const nextEdge = getOppositeEdgeFromUv(event.uv);
+          tryUpdateEdge(face, nextEdge);
+        }
+        state.from = state.progress;
+        state.to = 1;
+      } else {
+        state.from = state.progress;
+        state.to = 0;
+      }
+
+      state.startTime = performance.now();
+      state.active = true;
+
+      reportProgress(getAverageProgress(faceStatesRef.current), true);
+    },
+    [reportProgress, tryUpdateEdge]
+  );
+
+  useFrame(() => {
+    const faceStates = faceStatesRef.current;
+    const now = performance.now();
+
+    let anyAnimating = false;
+    let sum = 0;
+
+    for (const face of INTERACTIVE_FACES) {
+      const state = faceStates[face];
+
+      if (state.active) {
+        const elapsed = now - state.startTime;
+        const t = Math.min(elapsed / ANIM_DURATION, 1);
+        state.progress = state.from + (state.to - state.from) * easeInOut(t);
+
+        if (t >= 1) {
+          state.progress = state.to;
+          state.active = false;
+        } else {
+          anyAnimating = true;
+        }
+      }
+
+      sum += state.progress;
+    }
+
+    progressRef.current = sum / INTERACTIVE_FACES.length;
+    reportProgress(progressRef.current, anyAnimating);
+
+    const root = faceGroupRefs.current.bottom;
+    if (root) {
+      root.matrix.copy(closedMatrices.bottom);
+      root.matrixWorldNeedsUpdate = true;
+    }
+
+    const temp = tempMatricesRef.current;
+    const activeEdges = edgeMapRef.current;
+
+    for (const face of INTERACTIVE_FACES) {
+      const group = faceGroupRefs.current[face];
+      if (!group) continue;
+
+      const edge = activeEdges[face];
+      const basis = linkBases[face][edge];
+      const angle = basis.openAngle * faceStates[face].progress;
+
+      temp.pivot.makeTranslation(basis.pivot.x, basis.pivot.y, basis.pivot.z);
+      temp.rotate.makeRotationAxis(basis.axis, angle);
+      temp.unpivot.makeTranslation(-basis.pivot.x, -basis.pivot.y, -basis.pivot.z);
+
+      temp.local
+        .copy(temp.pivot)
+        .multiply(temp.rotate)
+        .multiply(temp.unpivot)
+        .multiply(basis.foldMatrix);
+
+      group.matrix.copy(temp.local);
+      group.matrixWorldNeedsUpdate = true;
+    }
+  });
+
+  function renderFaceNode(face: FaceName): ReactNode {
+    const onFaceClick =
+      face === "bottom"
+        ? undefined
+        : (event: ThreeEvent<MouseEvent>) => handleFaceClick(face, event);
+
+    return (
+      <group
+        key={face}
+        matrixAutoUpdate={false}
+        ref={(node) => {
+          faceGroupRefs.current[face] = node;
+        }}
+      >
+        <BoxFace
+          name={face}
+          planeSize={facePoses[face].planeSize}
+          showLabels={showLabels}
+          onClick={onFaceClick}
+        />
+        {childrenMap[face].map((child) => renderFaceNode(child))}
+      </group>
+    );
+  }
 
   return (
     <>
@@ -302,36 +751,7 @@ function Scene({
       <directionalLight position={[5, 8, 6]} intensity={0.7} />
       <directionalLight position={[-4, -2, -4]} intensity={0.25} />
 
-      {/* bottomを基準面として固定 */}
-      <group position={[0, -h / 2, 0]} rotation={[Math.PI / 2, 0, 0]}>
-        <BoxFace name="bottom" planeSize={[w, d]} showLabels={showLabels} />
-      </group>
-
-      <group ref={frontHingeRef} position={[0, -h / 2, d / 2]}>
-        <BoxFace name="front" planeSize={[w, h]} position={[0, h / 2, 0]} showLabels={showLabels} />
-      </group>
-
-      <group ref={backHingeRef} position={[0, -h / 2, -d / 2]}>
-        <group rotation={[0, Math.PI, 0]}>
-          <BoxFace name="back" planeSize={[w, h]} position={[0, h / 2, 0]} showLabels={showLabels} />
-          {/* topはback外周辺のヒンジで回転 */}
-          <group ref={topHingeRef} position={[0, h, 0]}>
-            <BoxFace name="top" planeSize={[w, d]} position={[0, d / 2, 0]} showLabels={showLabels} />
-          </group>
-        </group>
-      </group>
-
-      <group ref={leftHingeRef} position={[-w / 2, -h / 2, 0]}>
-        <group rotation={[0, -Math.PI / 2, 0]}>
-          <BoxFace name="left" planeSize={[d, h]} position={[0, h / 2, 0]} showLabels={showLabels} />
-        </group>
-      </group>
-
-      <group ref={rightHingeRef} position={[w / 2, -h / 2, 0]}>
-        <group rotation={[0, Math.PI / 2, 0]}>
-          <BoxFace name="right" planeSize={[d, h]} position={[0, h / 2, 0]} showLabels={showLabels} />
-        </group>
-      </group>
+      {renderFaceNode("bottom")}
 
       {showEdgeLengths && (
         <>

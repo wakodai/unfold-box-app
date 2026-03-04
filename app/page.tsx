@@ -2,6 +2,7 @@
 
 import dynamic from "next/dynamic";
 import { useState, useCallback } from "react";
+import type { CSSProperties } from "react";
 import type { BoxDimensions } from "@/components/BoxScene";
 
 // Three.jsはSSR非対応なのでdynamic importを使用
@@ -17,6 +18,8 @@ const PRESETS: { label: string; dims: BoxDimensions }[] = [
   { label: "直方体②", dims: { width: 4, height: 2, depth: 1 } },
   { label: "直方体③", dims: { width: 2, height: 3, depth: 2.5 } },
 ];
+
+const SLIDER_STYLE = { "--slider-color": "#f97316" } as CSSProperties;
 
 function SizeSlider({
   label,
@@ -49,8 +52,8 @@ function SizeSlider({
         step={STEP}
         value={value}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="w-full h-3 rounded-full appearance-none cursor-pointer"
-        style={{ accentColor: color }}
+        className="size-slider w-full"
+        style={{ "--slider-color": color } as CSSProperties}
       />
     </div>
   );
@@ -65,29 +68,26 @@ export default function Home() {
   const [targetProgress, setTargetProgress] = useState(0);
   const [manualProgress, setManualProgress] = useState<number | null>(null);
 
-  // UIのみに使う表示用ステート（アニメーション開始/終了時に更新）
-  const [displayState, setDisplayState] = useState<"solid" | "net" | "animating">("solid");
+  // UI表示用（BoxSceneの進捗通知に追従）
+  const [displayProgress, setDisplayProgress] = useState(0);
+  const [displayAnimating, setDisplayAnimating] = useState(false);
   const [sliderDisplay, setSliderDisplay] = useState(0);
 
   const handleProgressChange = useCallback((p: number, isAnimating: boolean) => {
-    setDisplayState(isAnimating ? "animating" : p > 0.5 ? "net" : "solid");
+    setDisplayProgress(p);
+    setDisplayAnimating(isAnimating);
+    setSliderDisplay(Math.round(p * 100));
   }, []);
 
-  const animateTo = useCallback(
-    (target: number) => {
-      if (displayState === "animating") return;
-      setManualProgress(null);     // アニメーションモードに切り替え
-      setTargetProgress(target);
-      setDisplayState("animating");
-    },
-    [displayState]
-  );
+  const animateTo = useCallback((target: number) => {
+    setManualProgress(null); // アニメーションモードに切り替え
+    setTargetProgress(target);
+  }, []);
 
   const handleSliderChange = useCallback((rawValue: number) => {
     const p = rawValue / 100;
     setManualProgress(p);
     setSliderDisplay(rawValue);
-    setDisplayState(p < 0.05 ? "solid" : p > 0.95 ? "net" : "animating");
   }, []);
 
   const handleSliderRelease = useCallback(() => {
@@ -97,9 +97,8 @@ export default function Home() {
     setManualProgress(null);
   }, [sliderDisplay]);
 
-  const isSolid = displayState === "solid";
-  const isNet = displayState === "net";
-  const isAnimating = displayState === "animating";
+  const isSolid = !displayAnimating && displayProgress < 0.05;
+  const isNet = !displayAnimating && displayProgress > 0.95;
 
   return (
     <div
@@ -183,12 +182,11 @@ export default function Home() {
             <div className="grid grid-cols-2 gap-2">
               <button
                 onClick={() => animateTo(0)}
-                disabled={isAnimating || isSolid}
                 className={`py-3 rounded-2xl text-sm font-black border-2 transition-all active:scale-95 ${
                   isSolid
                     ? "bg-blue-500 text-white border-blue-600 shadow-lg"
                     : "bg-white text-blue-500 border-blue-300 hover:bg-blue-50"
-                } disabled:opacity-50`}
+                }`}
               >
                 📦
                 <br />
@@ -196,12 +194,11 @@ export default function Home() {
               </button>
               <button
                 onClick={() => animateTo(1)}
-                disabled={isAnimating || isNet}
                 className={`py-3 rounded-2xl text-sm font-black border-2 transition-all active:scale-95 ${
                   isNet
                     ? "bg-green-500 text-white border-green-600 shadow-lg"
                     : "bg-white text-green-500 border-green-300 hover:bg-green-50"
-                } disabled:opacity-50`}
+                }`}
               >
                 📄
                 <br />
@@ -220,8 +217,8 @@ export default function Home() {
                 onChange={(e) => handleSliderChange(Number(e.target.value))}
                 onPointerUp={handleSliderRelease}
                 onTouchEnd={handleSliderRelease}
-                className="w-full h-4 rounded-full"
-                style={{ accentColor: "#f97316" }}
+                className="progress-slider w-full"
+                style={SLIDER_STYLE}
               />
             </div>
           </div>
