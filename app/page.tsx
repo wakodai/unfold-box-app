@@ -3,7 +3,7 @@
 import dynamic from "next/dynamic";
 import { useState } from "react";
 import type { CSSProperties } from "react";
-import type { BoxDimensions } from "@/components/BoxScene";
+import type { BoxDimensions, FoldActionRequest, FoldSpeed } from "@/components/BoxScene";
 
 // Three.jsはSSR非対応なのでdynamic importを使用
 const BoxScene = dynamic(() => import("@/components/BoxScene"), { ssr: false });
@@ -17,6 +17,11 @@ const PRESETS: { label: string; dims: BoxDimensions }[] = [
   { label: "直方体①", dims: { width: 3, height: 2, depth: 1.5 } },
   { label: "直方体②", dims: { width: 4, height: 2, depth: 1 } },
   { label: "直方体③", dims: { width: 2, height: 3, depth: 2.5 } },
+];
+
+const SPEED_OPTIONS: Array<{ value: FoldSpeed; label: string; icon: string }> = [
+  { value: "fast", label: "はやい", icon: "⚡" },
+  { value: "slow", label: "おそい", icon: "🐢" },
 ];
 
 function SizeSlider({
@@ -60,7 +65,16 @@ function SizeSlider({
 export default function Home() {
   const [dims, setDims] = useState<BoxDimensions>({ width: 2, height: 2, depth: 2 });
   const [showLabels, setShowLabels] = useState(true);
-  const [showEdgeLengths, setShowEdgeLengths] = useState(true);
+  const [showEdgeLengths, setShowEdgeLengths] = useState(false);
+  const [foldSpeed, setFoldSpeed] = useState<FoldSpeed>("fast");
+  const [actionRequest, setActionRequest] = useState<FoldActionRequest | null>(null);
+
+  const triggerAction = (type: FoldActionRequest["type"]) => {
+    setActionRequest((prev) => ({
+      type,
+      id: (prev?.id ?? 0) + 1,
+    }));
+  };
 
   return (
     <div
@@ -109,6 +123,8 @@ export default function Home() {
             dimensions={dims}
             showLabels={showLabels}
             showEdgeLengths={showEdgeLengths}
+            foldSpeed={foldSpeed}
+            actionRequest={actionRequest}
           />
 
           {/* 状態インジケーター */}
@@ -135,6 +151,50 @@ export default function Home() {
               <br />
               てんかいずがランダムに変わるよ
             </div>
+          </div>
+
+          <div className="p-4 border-b">
+            <h2 className="text-base font-black text-slate-700 mb-3">⚡ うごくはやさ</h2>
+            <div className="grid grid-cols-2 gap-2">
+              {SPEED_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  onClick={() => setFoldSpeed(option.value)}
+                  className={`rounded-2xl border-2 px-3 py-3 text-sm font-black transition-all active:scale-95 ${
+                    foldSpeed === option.value
+                      ? "border-violet-500 bg-violet-100 text-violet-800"
+                      : "border-slate-200 bg-white text-slate-500"
+                  }`}
+                >
+                  <span className="mr-1">{option.icon}</span>
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-xs font-bold text-slate-500">
+              「おそい」は「はやい」の半分のはやさだよ
+            </p>
+          </div>
+
+          <div className="p-4 border-b">
+            <h2 className="text-base font-black text-slate-700 mb-3">🎬 まとめてうごかす</h2>
+            <div className="grid grid-cols-1 gap-2">
+              <button
+                onClick={() => triggerAction("open_all")}
+                className="rounded-2xl border-2 border-emerald-500 bg-emerald-100 px-3 py-3 text-sm font-black text-emerald-800 transition-all active:scale-95"
+              >
+                📄 ぜんぶ ひらく
+              </button>
+              <button
+                onClick={() => triggerAction("close_all")}
+                className="rounded-2xl border-2 border-indigo-500 bg-indigo-100 px-3 py-3 text-sm font-black text-indigo-800 transition-all active:scale-95"
+              >
+                📦 ぜんぶ とじる
+              </button>
+            </div>
+            <p className="mt-2 text-xs font-bold text-slate-500">
+              へんしゅう中でも押すと、りったい表示にもどってうごくよ
+            </p>
           </div>
 
           {/* サイズ調整 */}

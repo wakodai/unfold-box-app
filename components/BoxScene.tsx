@@ -11,10 +11,20 @@ export interface BoxDimensions {
   depth: number;
 }
 
+export type FoldSpeed = "fast" | "slow";
+export type FoldActionKind = "open_all" | "close_all";
+
+export interface FoldActionRequest {
+  type: FoldActionKind;
+  id: number;
+}
+
 export interface BoxSceneProps {
   dimensions: BoxDimensions;
   showLabels: boolean;
   showEdgeLengths: boolean;
+  foldSpeed: FoldSpeed;
+  actionRequest?: FoldActionRequest | null;
   onProgressChange?: (progress: number, isAnimating: boolean) => void;
 }
 
@@ -1058,6 +1068,8 @@ function Scene({
   dimensions,
   showLabels,
   showEdgeLengths,
+  foldSpeed,
+  actionRequest,
   onProgressChange,
   isEditMode,
 }: BoxSceneProps & {
@@ -1073,6 +1085,9 @@ function Scene({
   const foldStatesRef = useRef(createInitialFoldStates());
   const hingeRefs = useRef<Record<FaceName, THREE.Group | null>>(createFaceRecord(() => null));
   const lastProgressReportRef = useRef({ progress: 0, isAnimating: false });
+  const handledActionIdRef = useRef(0);
+
+  const foldAnimMs = foldSpeed === "slow" ? FOLD_ANIM_MS * 2 : FOLD_ANIM_MS;
 
   const flatPoses = useMemo(
     () => buildFlatPosesFromTree(tree, faceSizes, rootPose) ?? initialProblem.poses,
@@ -1119,6 +1134,34 @@ function Scene({
       window.clearTimeout(dragResetId);
     };
   }, [isEditMode, tree, onProgressChange, updateDragState]);
+
+  useEffect(() => {
+    if (!actionRequest || isEditMode || handledActionIdRef.current === actionRequest.id) {
+      return;
+    }
+
+    handledActionIdRef.current = actionRequest.id;
+
+    const target = actionRequest.type === "open_all" ? 0 : 1;
+    const now = performance.now();
+    const foldStates = foldStatesRef.current;
+
+    for (const face of ALL_FACES) {
+      if (face === tree.root) {
+        continue;
+      }
+
+      const state = foldStates[face];
+      state.from = state.progress;
+      state.to = target;
+      state.startTime = now;
+      state.active = Math.abs(state.from - state.to) > 1e-5;
+
+      if (!state.active) {
+        state.progress = target;
+      }
+    }
+  }, [actionRequest, isEditMode, tree.root]);
 
   const handlePointerDown = useCallback(
     (face: FaceName, event: ThreeEvent<PointerEvent>) => {
@@ -1265,7 +1308,7 @@ function Scene({
       const state = foldStates[face];
       if (state.active) {
         const elapsed = now - state.startTime;
-        const t = Math.min(elapsed / FOLD_ANIM_MS, 1);
+        const t = Math.min(elapsed / foldAnimMs, 1);
         state.progress = state.from + (state.to - state.from) * easeInOut(t);
 
         if (t >= 1) {
@@ -1295,7 +1338,7 @@ function Scene({
       lastProgressReportRef.current = { progress: avg, isAnimating: anyAnimating };
       onProgressChange?.(avg, anyAnimating);
     }
-  });
+  }, -1);
 
   const displayPoses = dragState?.previewPoses ?? flatPoses;
 
@@ -1352,17 +1395,25 @@ function Scene({
 
 export default function BoxScene(props: BoxSceneProps) {
   const [problemVersion, setProblemVersion] = useState(0);
-  const [isEditMode, setIsEditMode] = useState(false);
+  const [editModeState, setEditModeState] = useState({
+    enabled: false,
+    baselineActionId: 0,
+  });
+  const currentActionId = props.actionRequest?.id ?? 0;
+  const isEditMode = editModeState.enabled && currentActionId <= editModeState.baselineActionId;
   const sceneKey = `${problemVersion}-${props.dimensions.width}-${props.dimensions.height}-${props.dimensions.depth}`;
 
   const handleNextProblem = useCallback(() => {
     setProblemVersion((prev) => prev + 1);
-    setIsEditMode(false);
-  }, []);
+    setEditModeState({ enabled: false, baselineActionId: currentActionId });
+  }, [currentActionId]);
 
   const handleToggleEdit = useCallback(() => {
-    setIsEditMode((prev) => !prev);
-  }, []);
+    setEditModeState({
+      enabled: !isEditMode,
+      baselineActionId: currentActionId,
+    });
+  }, [currentActionId, isEditMode]);
 
   return (
     <div className="relative h-full w-full">
