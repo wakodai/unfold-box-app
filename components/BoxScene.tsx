@@ -29,35 +29,52 @@ const FACE_COLORS = {
 
 type FaceName = keyof typeof FACE_COLORS;
 type HingeEdge = "top" | "bottom" | "left" | "right";
+type QuarterTurn = 0 | 1 | 2 | 3;
 type FaceLayout = { x: number; z: number };
-type LayoutState = Record<FaceName, FaceLayout>;
-type DualGraphState = Record<FaceName, Record<HingeEdge, boolean>>;
+type FacePose2D = FaceLayout & { turn: QuarterTurn };
+type PoseState = Record<FaceName, FacePose2D>;
 type FaceSizes = Record<FaceName, [number, number]>;
-type TreeState = {
+type NetTree = {
   root: FaceName;
-  edges: Record<FaceName, HingeEdge>;
+  edgeToParent: Partial<Record<FaceName, HingeEdge>>;
 };
-
-type SnapCandidate = {
-  edge: HingeEdge;
-  target: FaceLayout;
-  distance: number;
-};
-
-type DragState = {
-  face: FaceName;
-  pointerId: number;
-  offsetX: number;
-  offsetZ: number;
-  snapEdge: HingeEdge | null;
-};
-
 type FaceFoldState = {
   progress: number;
   from: number;
   to: number;
   startTime: number;
   active: boolean;
+};
+type DragState = {
+  face: FaceName;
+  pointerId: number;
+  offsetX: number;
+  offsetZ: number;
+  subtree: FaceName[];
+  subtreeOffsets: Partial<Record<FaceName, FaceLayout>>;
+  previewPoses: PoseState;
+  snapTree: NetTree | null;
+};
+type SnapCandidate = {
+  tree: NetTree;
+  poses: PoseState;
+  distance: number;
+};
+type OrderedChildren = Record<FaceName, FaceName[]>;
+type RelationTurns = Record<FaceName, Record<HingeEdge, QuarterTurn>>;
+type RelationPlacement = {
+  axis: "x" | "z";
+  childOffset: FaceLayout;
+  closeAngle: number;
+  parentEdge: HingeEdge;
+  turn: QuarterTurn;
+};
+type CanonicalVec3 = { x: number; y: number; z: number };
+type CanonicalFrame = {
+  center: CanonicalVec3;
+  u: CanonicalVec3;
+  v: CanonicalVec3;
+  size: [number, number];
 };
 
 const FACE_LABELS: Record<FaceName, string> = {
@@ -71,6 +88,8 @@ const FACE_LABELS: Record<FaceName, string> = {
 
 const ALL_FACES = ["bottom", "front", "back", "left", "right", "top"] as const;
 const HINGE_EDGES = ["top", "bottom", "left", "right"] as const;
+const ROOT_FACE: FaceName = "bottom";
+const INITIAL_ROOT_POSE: FacePose2D = { x: 0, z: 0, turn: 0 };
 
 const ADJACENCY: Record<FaceName, Record<HingeEdge, FaceName>> = {
   bottom: {
@@ -111,10 +130,9 @@ const ADJACENCY: Record<FaceName, Record<HingeEdge, FaceName>> = {
   },
 };
 
-const DEFAULT_TREE: TreeState = {
-  root: "bottom",
-  edges: {
-    bottom: "top",
+const DEFAULT_TREE: NetTree = {
+  root: ROOT_FACE,
+  edgeToParent: {
     front: "bottom",
     back: "bottom",
     left: "bottom",
@@ -125,41 +143,69 @@ const DEFAULT_TREE: TreeState = {
 
 const FOLD_ANIM_MS = 500;
 
+function createFaceRecord<T>(factory: (face: FaceName) => T): Record<FaceName, T> {
+  return {
+    bottom: factory("bottom"),
+    front: factory("front"),
+    back: factory("back"),
+    left: factory("left"),
+    right: factory("right"),
+    top: factory("top"),
+  };
+}
+
 function easeInOut(t: number): number {
   return t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
 }
 
 function createInitialFoldStates(): Record<FaceName, FaceFoldState> {
-  return {
-    bottom: { progress: 0, from: 0, to: 0, startTime: 0, active: false },
-    front: { progress: 0, from: 0, to: 0, startTime: 0, active: false },
-    back: { progress: 0, from: 0, to: 0, startTime: 0, active: false },
-    left: { progress: 0, from: 0, to: 0, startTime: 0, active: false },
-    right: { progress: 0, from: 0, to: 0, startTime: 0, active: false },
-    top: { progress: 0, from: 0, to: 0, startTime: 0, active: false },
-  };
+  return createFaceRecord(() => ({
+    progress: 0,
+    from: 0,
+    to: 0,
+    startTime: 0,
+    active: false,
+  }));
 }
 
-function createEmptyDualGraph(): DualGraphState {
-  return {
-    bottom: { top: false, bottom: false, left: false, right: false },
-    front: { top: false, bottom: false, left: false, right: false },
-    back: { top: false, bottom: false, left: false, right: false },
-    left: { top: false, bottom: false, left: false, right: false },
-    right: { top: false, bottom: false, left: false, right: false },
-    top: { top: false, bottom: false, left: false, right: false },
-  };
+function normalizeTurn(turn: number): QuarterTurn {
+  const next = ((turn % 4) + 4) % 4;
+  return next as QuarterTurn;
 }
 
-function cloneDualGraph(graph: DualGraphState): DualGraphState {
-  return {
-    bottom: { ...graph.bottom },
-    front: { ...graph.front },
-    back: { ...graph.back },
-    left: { ...graph.left },
-    right: { ...graph.right },
-    top: { ...graph.top },
-  };
+function quarterTurnToRadians(turn: QuarterTurn): number {
+  return turn * (Math.PI / 2);
+}
+
+function rotatePointByTurn(point: FaceLayout, turn: QuarterTurn): FaceLayout {
+  switch (turn) {
+    case 0:
+      return { x: point.x, z: point.z };
+    case 1:
+      return { x: point.z, z: -point.x };
+    case 2:
+      return { x: -point.x, z: -point.z };
+    case 3:
+      return { x: -point.z, z: point.x };
+  }
+}
+
+function getRotatedSize(size: [number, number], turn: QuarterTurn): [number, number] {
+  return turn % 2 === 0 ? size : [size[1], size[0]];
+}
+
+function getLocalEdgeCenter(size: [number, number], edge: HingeEdge): FaceLayout {
+  const [sx, sz] = size;
+  switch (edge) {
+    case "top":
+      return { x: 0, z: sz / 2 };
+    case "bottom":
+      return { x: 0, z: -sz / 2 };
+    case "left":
+      return { x: -sx / 2, z: 0 };
+    case "right":
+      return { x: sx / 2, z: 0 };
+  }
 }
 
 function getEdgeBetweenFaces(from: FaceName, to: FaceName): HingeEdge | null {
@@ -169,30 +215,6 @@ function getEdgeBetweenFaces(from: FaceName, to: FaceName): HingeEdge | null {
     }
   }
   return null;
-}
-
-function setDualConnection(graph: DualGraphState, face: FaceName, edge: HingeEdge, connected: boolean) {
-  graph[face][edge] = connected;
-  const neighbor = ADJACENCY[face][edge];
-  const reverse = getEdgeBetweenFaces(neighbor, face);
-  if (reverse) {
-    graph[neighbor][reverse] = connected;
-  }
-}
-
-function treeToDualGraph(tree: TreeState): DualGraphState {
-  const graph = createEmptyDualGraph();
-  for (const face of ALL_FACES) {
-    if (face === tree.root) {
-      continue;
-    }
-    setDualConnection(graph, face, tree.edges[face], true);
-  }
-  return graph;
-}
-
-function getConnectedEdgesForFace(graph: DualGraphState, face: FaceName): HingeEdge[] {
-  return HINGE_EDGES.filter((edge) => graph[face][edge]);
 }
 
 function getFaceSizes(dimensions: BoxDimensions): FaceSizes {
@@ -207,121 +229,353 @@ function getFaceSizes(dimensions: BoxDimensions): FaceSizes {
   };
 }
 
-function getEdgeOffset(size: [number, number], edge: HingeEdge): FaceLayout {
-  const [sx, sz] = size;
-  switch (edge) {
-    case "top":
-      return { x: 0, z: sz / 2 };
+function add3(a: CanonicalVec3, b: CanonicalVec3): CanonicalVec3 {
+  return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
+}
+
+function mul3(a: CanonicalVec3, scalar: number): CanonicalVec3 {
+  return { x: a.x * scalar, y: a.y * scalar, z: a.z * scalar };
+}
+
+function dot3(a: CanonicalVec3, b: CanonicalVec3): number {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+function cross3(a: CanonicalVec3, b: CanonicalVec3): CanonicalVec3 {
+  return {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  };
+}
+
+function length3(a: CanonicalVec3): number {
+  return Math.hypot(a.x, a.y, a.z);
+}
+
+function normalize3(a: CanonicalVec3): CanonicalVec3 {
+  const len = length3(a);
+  return { x: a.x / len, y: a.y / len, z: a.z / len };
+}
+
+function approx3(a: CanonicalVec3, b: CanonicalVec3, eps = 1e-6): boolean {
+  return Math.abs(a.x - b.x) < eps && Math.abs(a.y - b.y) < eps && Math.abs(a.z - b.z) < eps;
+}
+
+function rotateAroundAxis(vector: CanonicalVec3, axis: CanonicalVec3, angle: number): CanonicalVec3 {
+  const unitAxis = normalize3(axis);
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  return add3(
+    add3(mul3(vector, cos), mul3(cross3(unitAxis, vector), sin)),
+    mul3(unitAxis, dot3(unitAxis, vector) * (1 - cos))
+  );
+}
+
+function getCanonicalFrame(face: FaceName): CanonicalFrame {
+  const dims = { width: 2, height: 3, depth: 5 };
+  const { width: w, height: h, depth: d } = dims;
+  switch (face) {
     case "bottom":
-      return { x: 0, z: -sz / 2 };
+      return {
+        center: { x: 0, y: 0, z: 0 },
+        u: { x: 1, y: 0, z: 0 },
+        v: { x: 0, y: 0, z: 1 },
+        size: [w, d],
+      };
+    case "front":
+      return {
+        center: { x: 0, y: h / 2, z: d / 2 },
+        u: { x: 1, y: 0, z: 0 },
+        v: { x: 0, y: 1, z: 0 },
+        size: [w, h],
+      };
+    case "back":
+      return {
+        center: { x: 0, y: h / 2, z: -d / 2 },
+        u: { x: -1, y: 0, z: 0 },
+        v: { x: 0, y: 1, z: 0 },
+        size: [w, h],
+      };
     case "left":
-      return { x: -sx / 2, z: 0 };
+      return {
+        center: { x: -w / 2, y: h / 2, z: 0 },
+        u: { x: 0, y: 0, z: 1 },
+        v: { x: 0, y: 1, z: 0 },
+        size: [d, h],
+      };
     case "right":
-      return { x: sx / 2, z: 0 };
+      return {
+        center: { x: w / 2, y: h / 2, z: 0 },
+        u: { x: 0, y: 0, z: -1 },
+        v: { x: 0, y: 1, z: 0 },
+        size: [d, h],
+      };
+    case "top":
+      return {
+        center: { x: 0, y: h, z: 0 },
+        u: { x: 1, y: 0, z: 0 },
+        v: { x: 0, y: 0, z: -1 },
+        size: [w, d],
+      };
   }
 }
 
-function getFoldBasis(size: [number, number], edge: HingeEdge) {
-  const [sx, sz] = size;
-  const pivot =
-    edge === "top"
-      ? new THREE.Vector3(0, 0, sz / 2)
-      : edge === "bottom"
-      ? new THREE.Vector3(0, 0, -sz / 2)
-      : edge === "left"
-      ? new THREE.Vector3(-sx / 2, 0, 0)
-      : new THREE.Vector3(sx / 2, 0, 0);
-
-  const axis =
-    edge === "top" || edge === "bottom"
-      ? new THREE.Vector3(1, 0, 0)
-      : new THREE.Vector3(0, 0, 1);
-
-  const center = new THREE.Vector3(0, 0, 0);
-  const plus = center
-    .clone()
-    .sub(pivot)
-    .applyAxisAngle(axis, Math.PI / 2)
-    .add(pivot);
-  const minus = center
-    .clone()
-    .sub(pivot)
-    .applyAxisAngle(axis, -Math.PI / 2)
-    .add(pivot);
-
-  const openAngle = plus.y >= minus.y ? Math.PI / 2 : -Math.PI / 2;
-  return { pivot, axis, openAngle };
+function getCanonicalEdgeInfo(frame: CanonicalFrame, edge: HingeEdge) {
+  const [sx, sz] = frame.size;
+  switch (edge) {
+    case "top":
+      return {
+        center: add3(frame.center, mul3(frame.v, sz / 2)),
+        tangent: frame.u,
+      };
+    case "bottom":
+      return {
+        center: add3(frame.center, mul3(frame.v, -sz / 2)),
+        tangent: frame.u,
+      };
+    case "left":
+      return {
+        center: add3(frame.center, mul3(frame.u, -sx / 2)),
+        tangent: frame.v,
+      };
+    case "right":
+      return {
+        center: add3(frame.center, mul3(frame.u, sx / 2)),
+        tangent: frame.v,
+      };
+  }
 }
 
-function buildLayoutFromGraph(graph: DualGraphState, sizes: FaceSizes, root: FaceName): LayoutState | null {
-  const layout: Partial<LayoutState> = { [root]: { x: 0, z: 0 } };
-  const stack: FaceName[] = [root];
+function findTurnFromBasis(
+  childU: CanonicalVec3,
+  childV: CanonicalVec3,
+  parentU: CanonicalVec3,
+  parentV: CanonicalVec3
+): QuarterTurn {
+  const candidates: Array<{ turn: QuarterTurn; u: CanonicalVec3; v: CanonicalVec3 }> = [
+    { turn: 0, u: parentU, v: parentV },
+    { turn: 1, u: mul3(parentV, -1), v: parentU },
+    { turn: 2, u: mul3(parentU, -1), v: mul3(parentV, -1) },
+    { turn: 3, u: parentV, v: mul3(parentU, -1) },
+  ];
+
+  const match = candidates.find((candidate) => approx3(childU, candidate.u) && approx3(childV, candidate.v));
+  return match ? match.turn : 0;
+}
+
+function createRelationTurns(): RelationTurns {
+  return createFaceRecord((parent) => {
+    const parentFrame = getCanonicalFrame(parent);
+    const parentNormal = cross3(parentFrame.u, parentFrame.v);
+
+    return {
+      top: (() => {
+        const child = ADJACENCY[parent].top;
+        const childFrame = getCanonicalFrame(child);
+        const childNormal = cross3(childFrame.u, childFrame.v);
+        const parentEdge = getCanonicalEdgeInfo(parentFrame, "top");
+        const unfoldAngle = [Math.PI / 2, -Math.PI / 2].find((angle) =>
+          approx3(rotateAroundAxis(childNormal, parentEdge.tangent, angle), parentNormal)
+        );
+        const angle = unfoldAngle ?? 0;
+        return findTurnFromBasis(
+          rotateAroundAxis(childFrame.u, parentEdge.tangent, angle),
+          rotateAroundAxis(childFrame.v, parentEdge.tangent, angle),
+          parentFrame.u,
+          parentFrame.v
+        );
+      })(),
+      bottom: (() => {
+        const child = ADJACENCY[parent].bottom;
+        const childFrame = getCanonicalFrame(child);
+        const childNormal = cross3(childFrame.u, childFrame.v);
+        const parentEdge = getCanonicalEdgeInfo(parentFrame, "bottom");
+        const unfoldAngle = [Math.PI / 2, -Math.PI / 2].find((angle) =>
+          approx3(rotateAroundAxis(childNormal, parentEdge.tangent, angle), parentNormal)
+        );
+        const angle = unfoldAngle ?? 0;
+        return findTurnFromBasis(
+          rotateAroundAxis(childFrame.u, parentEdge.tangent, angle),
+          rotateAroundAxis(childFrame.v, parentEdge.tangent, angle),
+          parentFrame.u,
+          parentFrame.v
+        );
+      })(),
+      left: (() => {
+        const child = ADJACENCY[parent].left;
+        const childFrame = getCanonicalFrame(child);
+        const childNormal = cross3(childFrame.u, childFrame.v);
+        const parentEdge = getCanonicalEdgeInfo(parentFrame, "left");
+        const unfoldAngle = [Math.PI / 2, -Math.PI / 2].find((angle) =>
+          approx3(rotateAroundAxis(childNormal, parentEdge.tangent, angle), parentNormal)
+        );
+        const angle = unfoldAngle ?? 0;
+        return findTurnFromBasis(
+          rotateAroundAxis(childFrame.u, parentEdge.tangent, angle),
+          rotateAroundAxis(childFrame.v, parentEdge.tangent, angle),
+          parentFrame.u,
+          parentFrame.v
+        );
+      })(),
+      right: (() => {
+        const child = ADJACENCY[parent].right;
+        const childFrame = getCanonicalFrame(child);
+        const childNormal = cross3(childFrame.u, childFrame.v);
+        const parentEdge = getCanonicalEdgeInfo(parentFrame, "right");
+        const unfoldAngle = [Math.PI / 2, -Math.PI / 2].find((angle) =>
+          approx3(rotateAroundAxis(childNormal, parentEdge.tangent, angle), parentNormal)
+        );
+        const angle = unfoldAngle ?? 0;
+        return findTurnFromBasis(
+          rotateAroundAxis(childFrame.u, parentEdge.tangent, angle),
+          rotateAroundAxis(childFrame.v, parentEdge.tangent, angle),
+          parentFrame.u,
+          parentFrame.v
+        );
+      })(),
+    };
+  });
+}
+
+const RELATION_TURNS = createRelationTurns();
+
+function buildChildrenMap(tree: NetTree): OrderedChildren {
+  const children = createFaceRecord(() => [] as FaceName[]);
+
+  for (const face of ALL_FACES) {
+    if (face === tree.root) {
+      continue;
+    }
+
+    const edge = tree.edgeToParent[face];
+    if (!edge) {
+      continue;
+    }
+
+    const parent = ADJACENCY[face][edge];
+    children[parent].push(face);
+  }
+
+  return children;
+}
+
+function validateTree(tree: NetTree): boolean {
+  if (tree.root !== ROOT_FACE) {
+    return false;
+  }
+
+  for (const face of ALL_FACES) {
+    if (face === tree.root) {
+      continue;
+    }
+    if (!tree.edgeToParent[face]) {
+      return false;
+    }
+  }
+
+  const children = buildChildrenMap(tree);
+  const visited = new Set<FaceName>();
+  const stack: FaceName[] = [tree.root];
 
   while (stack.length > 0) {
     const face = stack.pop();
     if (!face) {
       continue;
     }
+    if (visited.has(face)) {
+      return false;
+    }
+    visited.add(face);
+    for (const child of children[face]) {
+      stack.push(child);
+    }
+  }
 
-    const facePos = layout[face];
-    if (!facePos) {
+  return visited.size === ALL_FACES.length;
+}
+
+function getWorldEdgeCenter(pose: FacePose2D, size: [number, number], edge: HingeEdge): FaceLayout {
+  const offset = rotatePointByTurn(getLocalEdgeCenter(size, edge), pose.turn);
+  return {
+    x: pose.x + offset.x,
+    z: pose.z + offset.z,
+  };
+}
+
+function buildFlatPosesFromTree(tree: NetTree, sizes: FaceSizes, rootPose: FacePose2D): PoseState | null {
+  if (!validateTree(tree)) {
+    return null;
+  }
+
+  const children = buildChildrenMap(tree);
+  const poses: Partial<PoseState> = {
+    [tree.root]: rootPose,
+  };
+  const stack: FaceName[] = [tree.root];
+
+  while (stack.length > 0) {
+    const parent = stack.pop();
+    if (!parent) {
       continue;
     }
 
-    for (const edge of HINGE_EDGES) {
-      if (!graph[face][edge]) {
-        continue;
+    const parentPose = poses[parent];
+    if (!parentPose) {
+      return null;
+    }
+
+    for (const child of children[parent]) {
+      const parentEdge = getEdgeBetweenFaces(parent, child);
+      const childEdge = tree.edgeToParent[child];
+
+      if (!parentEdge || !childEdge) {
+        return null;
       }
 
-      const neighbor = ADJACENCY[face][edge];
-      if (layout[neighbor]) {
-        continue;
-      }
+      const turn = normalizeTurn(parentPose.turn + RELATION_TURNS[parent][parentEdge]);
+      const parentEdgeCenter = getWorldEdgeCenter(parentPose, sizes[parent], parentEdge);
+      const childEdgeCenter = rotatePointByTurn(getLocalEdgeCenter(sizes[child], childEdge), turn);
 
-      const reverseEdge = getEdgeBetweenFaces(neighbor, face);
-      if (!reverseEdge) {
-        continue;
-      }
-
-      const edgeOffset = getEdgeOffset(sizes[face], edge);
-      const reverseOffset = getEdgeOffset(sizes[neighbor], reverseEdge);
-
-      layout[neighbor] = {
-        x: facePos.x + edgeOffset.x - reverseOffset.x,
-        z: facePos.z + edgeOffset.z - reverseOffset.z,
+      poses[child] = {
+        x: parentEdgeCenter.x - childEdgeCenter.x,
+        z: parentEdgeCenter.z - childEdgeCenter.z,
+        turn,
       };
 
-      stack.push(neighbor);
+      stack.push(child);
     }
   }
 
   for (const face of ALL_FACES) {
-    if (!layout[face]) {
+    if (!poses[face]) {
       return null;
     }
   }
 
-  return layout as LayoutState;
+  return poses as PoseState;
 }
 
 function hasRectangleOverlap(
-  aPos: FaceLayout,
+  aPose: FacePose2D,
   aSize: [number, number],
-  bPos: FaceLayout,
+  bPose: FacePose2D,
   bSize: [number, number],
   eps = 1e-3
 ): boolean {
-  const overlapX = Math.abs(aPos.x - bPos.x) < (aSize[0] + bSize[0]) / 2 - eps;
-  const overlapZ = Math.abs(aPos.z - bPos.z) < (aSize[1] + bSize[1]) / 2 - eps;
+  const [aw, ah] = getRotatedSize(aSize, aPose.turn);
+  const [bw, bh] = getRotatedSize(bSize, bPose.turn);
+  const overlapX = Math.abs(aPose.x - bPose.x) < (aw + bw) / 2 - eps;
+  const overlapZ = Math.abs(aPose.z - bPose.z) < (ah + bh) / 2 - eps;
   return overlapX && overlapZ;
 }
 
-function hasAnyOverlap(layout: LayoutState, sizes: FaceSizes): boolean {
+function hasAnyOverlap(poses: PoseState, sizes: FaceSizes): boolean {
   for (let i = 0; i < ALL_FACES.length; i += 1) {
     for (let j = i + 1; j < ALL_FACES.length; j += 1) {
       const a = ALL_FACES[i];
       const b = ALL_FACES[j];
-      if (hasRectangleOverlap(layout[a], sizes[a], layout[b], sizes[b])) {
+      if (hasRectangleOverlap(poses[a], sizes[a], poses[b], sizes[b])) {
         return true;
       }
     }
@@ -329,48 +583,61 @@ function hasAnyOverlap(layout: LayoutState, sizes: FaceSizes): boolean {
   return false;
 }
 
-function normalizeLayout(layout: LayoutState, sizes: FaceSizes): LayoutState {
+function measureBounds(poses: PoseState, sizes: FaceSizes) {
   let minX = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
   let minZ = Number.POSITIVE_INFINITY;
   let maxZ = Number.NEGATIVE_INFINITY;
 
   for (const face of ALL_FACES) {
-    const [sx, sz] = sizes[face];
-    const pos = layout[face];
-    minX = Math.min(minX, pos.x - sx / 2);
-    maxX = Math.max(maxX, pos.x + sx / 2);
-    minZ = Math.min(minZ, pos.z - sz / 2);
-    maxZ = Math.max(maxZ, pos.z + sz / 2);
+    const pose = poses[face];
+    const [sx, sz] = getRotatedSize(sizes[face], pose.turn);
+    minX = Math.min(minX, pose.x - sx / 2);
+    maxX = Math.max(maxX, pose.x + sx / 2);
+    minZ = Math.min(minZ, pose.z - sz / 2);
+    maxZ = Math.max(maxZ, pose.z + sz / 2);
   }
 
-  const cx = (minX + maxX) / 2;
-  const cz = (minZ + maxZ) / 2;
+  return { minX, maxX, minZ, maxZ };
+}
 
+function translatePoses(poses: PoseState, dx: number, dz: number): PoseState {
+  return createFaceRecord((face) => ({
+    x: poses[face].x + dx,
+    z: poses[face].z + dz,
+    turn: poses[face].turn,
+  }));
+}
+
+function createCenteredRootPose(poses: PoseState, sizes: FaceSizes): FacePose2D {
+  const bounds = measureBounds(poses, sizes);
   return {
-    bottom: { x: layout.bottom.x - cx, z: layout.bottom.z - cz },
-    front: { x: layout.front.x - cx, z: layout.front.z - cz },
-    back: { x: layout.back.x - cx, z: layout.back.z - cz },
-    left: { x: layout.left.x - cx, z: layout.left.z - cz },
-    right: { x: layout.right.x - cx, z: layout.right.z - cz },
-    top: { x: layout.top.x - cx, z: layout.top.z - cz },
+    x: -((bounds.minX + bounds.maxX) / 2),
+    z: -((bounds.minZ + bounds.maxZ) / 2),
+    turn: 0,
   };
 }
 
-function createRandomTreeGraph(): { graph: DualGraphState; root: FaceName } {
-  const graph = createEmptyDualGraph();
-  const root = ALL_FACES[Math.floor(Math.random() * ALL_FACES.length)];
-  const visited = new Set<FaceName>([root]);
+function createRandomTree(): NetTree {
+  const edgeToParent: Partial<Record<FaceName, HingeEdge>> = {};
+  const visited = new Set<FaceName>([ROOT_FACE]);
 
   while (visited.size < ALL_FACES.length) {
-    const candidates: Array<{ face: FaceName; edge: HingeEdge; neighbor: FaceName }> = [];
+    const candidates: Array<{ parent: FaceName; child: FaceName; childEdge: HingeEdge }> = [];
 
-    for (const face of visited) {
-      for (const edge of HINGE_EDGES) {
-        const neighbor = ADJACENCY[face][edge];
-        if (!visited.has(neighbor)) {
-          candidates.push({ face, edge, neighbor });
+    for (const parent of visited) {
+      for (const parentEdge of HINGE_EDGES) {
+        const child = ADJACENCY[parent][parentEdge];
+        if (visited.has(child)) {
+          continue;
         }
+
+        const childEdge = getEdgeBetweenFaces(child, parent);
+        if (!childEdge) {
+          continue;
+        }
+
+        candidates.push({ parent, child, childEdge });
       }
     }
 
@@ -379,131 +646,207 @@ function createRandomTreeGraph(): { graph: DualGraphState; root: FaceName } {
     }
 
     const pick = candidates[Math.floor(Math.random() * candidates.length)];
-    setDualConnection(graph, pick.face, pick.edge, true);
-    visited.add(pick.neighbor);
+    visited.add(pick.child);
+    edgeToParent[pick.child] = pick.childEdge;
   }
 
-  return { graph, root };
+  return {
+    root: ROOT_FACE,
+    edgeToParent,
+  };
 }
 
-function createProblemFromTree(tree: TreeState, sizes: FaceSizes): { layout: LayoutState; graph: DualGraphState } {
-  const graph = treeToDualGraph(tree);
-  const layout = buildLayoutFromGraph(graph, sizes, tree.root);
-
-  if (!layout) {
-    const fallback: LayoutState = {
-      bottom: { x: 0, z: 0 },
-      front: { x: 0, z: 2 },
-      back: { x: 0, z: -2 },
-      left: { x: -2, z: 0 },
-      right: { x: 2, z: 0 },
-      top: { x: 0, z: -4 },
+function createProblemFromTree(tree: NetTree, sizes: FaceSizes) {
+  const posesAtOrigin = buildFlatPosesFromTree(tree, sizes, INITIAL_ROOT_POSE);
+  if (!posesAtOrigin) {
+    const fallbackAtOrigin = buildFlatPosesFromTree(DEFAULT_TREE, sizes, INITIAL_ROOT_POSE)!;
+    const rootPose = createCenteredRootPose(fallbackAtOrigin, sizes);
+    return {
+      tree: DEFAULT_TREE,
+      rootPose,
+      poses: translatePoses(fallbackAtOrigin, rootPose.x, rootPose.z),
     };
-    return { layout: fallback, graph };
   }
 
-  return { layout: normalizeLayout(layout, sizes), graph };
+  const rootPose = createCenteredRootPose(posesAtOrigin, sizes);
+  return {
+    tree,
+    rootPose,
+    poses: translatePoses(posesAtOrigin, rootPose.x, rootPose.z),
+  };
 }
 
-function generateRandomProblem(dimensions: BoxDimensions): { layout: LayoutState; graph: DualGraphState } {
+function generateRandomProblem(dimensions: BoxDimensions) {
   const sizes = getFaceSizes(dimensions);
 
   for (let attempt = 0; attempt < 240; attempt += 1) {
-    const { graph, root } = createRandomTreeGraph();
-    const layout = buildLayoutFromGraph(graph, sizes, root);
-
-    if (!layout) {
+    const tree = createRandomTree();
+    const posesAtOrigin = buildFlatPosesFromTree(tree, sizes, INITIAL_ROOT_POSE);
+    if (!posesAtOrigin || hasAnyOverlap(posesAtOrigin, sizes)) {
       continue;
     }
 
-    const normalized = normalizeLayout(layout, sizes);
-    if (!hasAnyOverlap(normalized, sizes)) {
-      return { layout: normalized, graph };
-    }
+    const rootPose = createCenteredRootPose(posesAtOrigin, sizes);
+    return {
+      tree,
+      rootPose,
+      poses: translatePoses(posesAtOrigin, rootPose.x, rootPose.z),
+    };
   }
 
   return createProblemFromTree(DEFAULT_TREE, sizes);
 }
 
-function canPlaceWithoutOverlap(
-  face: FaceName,
-  nextPos: FaceLayout,
-  layout: LayoutState,
-  sizes: FaceSizes,
-  ignoreFaces: FaceName[] = []
-): boolean {
-  const ignore = new Set(ignoreFaces);
+function collectSubtreeFaces(tree: NetTree, root: FaceName): FaceName[] {
+  const children = buildChildrenMap(tree);
+  const stack = [root];
+  const result: FaceName[] = [];
 
-  for (const other of ALL_FACES) {
-    if (other === face || ignore.has(other)) {
+  while (stack.length > 0) {
+    const face = stack.pop();
+    if (!face) {
       continue;
     }
-
-    if (hasRectangleOverlap(nextPos, sizes[face], layout[other], sizes[other])) {
-      return false;
+    result.push(face);
+    for (const child of children[face]) {
+      stack.push(child);
     }
   }
 
-  return true;
+  return result;
+}
+
+function getPreviewPosesByTranslation(
+  poses: PoseState,
+  subtree: FaceName[],
+  subtreeOffsets: Partial<Record<FaceName, FaceLayout>>,
+  rootFace: FaceName,
+  targetPos: FaceLayout
+): PoseState {
+  const next = createFaceRecord((face) => ({ ...poses[face] }));
+
+  for (const face of subtree) {
+    const offset = subtreeOffsets[face];
+    if (!offset) {
+      continue;
+    }
+
+    next[face] = {
+      x: targetPos.x + offset.x,
+      z: targetPos.z + offset.z,
+      turn: poses[face].turn,
+    };
+  }
+
+  next[rootFace] = {
+    x: targetPos.x,
+    z: targetPos.z,
+    turn: poses[rootFace].turn,
+  };
+
+  return next;
+}
+
+function reattachSubtree(tree: NetTree, face: FaceName, edge: HingeEdge): NetTree {
+  return {
+    root: tree.root,
+    edgeToParent: {
+      ...tree.edgeToParent,
+      [face]: edge,
+    },
+  };
 }
 
 function findSnapCandidate(
   face: FaceName,
   proposedPos: FaceLayout,
-  layout: LayoutState,
-  graph: DualGraphState,
-  sizes: FaceSizes
+  tree: NetTree,
+  sizes: FaceSizes,
+  rootPose: FacePose2D,
+  subtree: FaceName[]
 ): SnapCandidate | null {
-  const [sx, sz] = sizes[face];
-  const threshold = Math.max(0.3, Math.min(sx, sz) * 0.45);
+  const threshold = Math.max(0.3, Math.min(sizes[face][0], sizes[face][1]) * 0.45);
+  const subtreeSet = new Set(subtree);
   let best: SnapCandidate | null = null;
 
   for (const edge of HINGE_EDGES) {
-    if (graph[face][edge]) {
-      continue;
-    }
-
     const neighbor = ADJACENCY[face][edge];
-    const reverseEdge = getEdgeBetweenFaces(neighbor, face);
-
-    if (!reverseEdge) {
+    if (subtreeSet.has(neighbor)) {
       continue;
     }
 
-    const neighborPos = layout[neighbor];
-    const edgeOffset = getEdgeOffset(sizes[face], edge);
-    const reverseOffset = getEdgeOffset(sizes[neighbor], reverseEdge);
+    const candidateTree = reattachSubtree(tree, face, edge);
+    if (!validateTree(candidateTree)) {
+      continue;
+    }
 
-    const target = {
-      x: neighborPos.x + reverseOffset.x - edgeOffset.x,
-      z: neighborPos.z + reverseOffset.z - edgeOffset.z,
-    };
+    const candidatePoses = buildFlatPosesFromTree(candidateTree, sizes, rootPose);
+    if (!candidatePoses || hasAnyOverlap(candidatePoses, sizes)) {
+      continue;
+    }
 
-    const distance = Math.hypot(target.x - proposedPos.x, target.z - proposedPos.z);
+    const candidateRoot = candidatePoses[face];
+    const distance = Math.hypot(candidateRoot.x - proposedPos.x, candidateRoot.z - proposedPos.z);
     if (distance > threshold) {
       continue;
     }
 
-    if (!canPlaceWithoutOverlap(face, target, layout, sizes, [neighbor])) {
-      continue;
-    }
-
     if (!best || distance < best.distance) {
-      best = { edge, target, distance };
+      best = {
+        tree: candidateTree,
+        poses: candidatePoses,
+        distance,
+      };
     }
   }
 
   return best;
 }
 
-function FaceTile({
+function getConnectionPlacement(
+  parent: FaceName,
+  child: FaceName,
+  tree: NetTree,
+  sizes: FaceSizes
+): RelationPlacement | null {
+  const parentEdge = getEdgeBetweenFaces(parent, child);
+  const childEdge = tree.edgeToParent[child];
+  if (!parentEdge || !childEdge) {
+    return null;
+  }
+
+  const turn = RELATION_TURNS[parent][parentEdge];
+  const rotatedChildEdgeCenter = rotatePointByTurn(getLocalEdgeCenter(sizes[child], childEdge), turn);
+  const childOffset = {
+    x: -rotatedChildEdgeCenter.x,
+    z: -rotatedChildEdgeCenter.z,
+  };
+
+  const axis = parentEdge === "top" || parentEdge === "bottom" ? "x" : "z";
+  const closeAngle =
+    axis === "x"
+      ? childOffset.z >= 0
+        ? -Math.PI / 2
+        : Math.PI / 2
+      : childOffset.x >= 0
+      ? Math.PI / 2
+      : -Math.PI / 2;
+
+  return {
+    axis,
+    childOffset,
+    closeAngle,
+    parentEdge,
+    turn,
+  };
+}
+
+function FaceSurface({
   face,
   size,
-  position,
   showLabels,
   showEdgeLengths,
-  isEditMode,
-  setFoldRef,
+  highlight,
   onClick,
   onPointerDown,
   onPointerMove,
@@ -511,15 +854,13 @@ function FaceTile({
 }: {
   face: FaceName;
   size: [number, number];
-  position: FaceLayout;
   showLabels: boolean;
   showEdgeLengths: boolean;
-  isEditMode: boolean;
-  setFoldRef: (node: THREE.Group | null) => void;
-  onClick: (event: ThreeEvent<MouseEvent>) => void;
-  onPointerDown: (event: ThreeEvent<PointerEvent>) => void;
-  onPointerMove: (event: ThreeEvent<PointerEvent>) => void;
-  onPointerUp: (event: ThreeEvent<PointerEvent>) => void;
+  highlight: boolean;
+  onClick?: (event: ThreeEvent<MouseEvent>) => void;
+  onPointerDown?: (event: ThreeEvent<PointerEvent>) => void;
+  onPointerMove?: (event: ThreeEvent<PointerEvent>) => void;
+  onPointerUp?: (event: ThreeEvent<PointerEvent>) => void;
 }) {
   const [sx, sz] = size;
   const planeGeo = useMemo(() => new THREE.PlaneGeometry(sx, sz), [sx, sz]);
@@ -535,77 +876,180 @@ function FaceTile({
   const labelSize = Math.min(sx, sz) * 0.2;
 
   return (
-    <group position={[position.x, 0, position.z]}>
-      <group
-        ref={setFoldRef}
-        matrixAutoUpdate={false}
+    <>
+      <mesh
+        geometry={planeGeo}
+        rotation={[-Math.PI / 2, 0, 0]}
+        onClick={onClick}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
       >
-        <mesh
-          geometry={planeGeo}
+        <meshStandardMaterial
+          color={FACE_COLORS[face]}
+          transparent
+          opacity={highlight ? 0.95 : 0.9}
+          emissive={highlight ? "#fef08a" : "#000000"}
+          emissiveIntensity={highlight ? 0.1 : 0}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+
+      <lineSegments geometry={edgeGeo} rotation={[-Math.PI / 2, 0, 0]}>
+        <lineBasicMaterial color="#1f2937" />
+      </lineSegments>
+
+      {showLabels && (
+        <Text
+          position={[0, 0.035, 0]}
           rotation={[-Math.PI / 2, 0, 0]}
-          onClick={onClick}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
+          fontSize={labelSize}
+          color="#111827"
+          anchorX="center"
+          anchorY="middle"
+          outlineWidth={labelSize * 0.06}
+          outlineColor="white"
         >
-          <meshStandardMaterial
-            color={FACE_COLORS[face]}
-            transparent
-            opacity={isEditMode ? 0.95 : 0.9}
-            emissive={isEditMode ? "#fef08a" : "#000000"}
-            emissiveIntensity={isEditMode ? 0.1 : 0}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
+          {FACE_LABELS[face]}
+        </Text>
+      )}
 
-        <lineSegments geometry={edgeGeo} rotation={[-Math.PI / 2, 0, 0]}>
-          <lineBasicMaterial color="#1f2937" />
-        </lineSegments>
-
-        {showLabels && (
+      {showEdgeLengths && (
+        <>
           <Text
-            position={[0, 0.035, 0]}
+            position={[0, 0.03, sz / 2 + 0.16]}
             rotation={[-Math.PI / 2, 0, 0]}
-            fontSize={labelSize}
-            color="#111827"
+            fontSize={0.16}
+            color="#0f172a"
             anchorX="center"
             anchorY="middle"
-            outlineWidth={labelSize * 0.06}
+            outlineWidth={0.012}
             outlineColor="white"
           >
-            {FACE_LABELS[face]}
+            {`${sx}`}
           </Text>
-        )}
+          <Text
+            position={[sx / 2 + 0.16, 0.03, 0]}
+            rotation={[-Math.PI / 2, 0, 0]}
+            fontSize={0.16}
+            color="#0f172a"
+            anchorX="center"
+            anchorY="middle"
+            outlineWidth={0.012}
+            outlineColor="white"
+          >
+            {`${sz}`}
+          </Text>
+        </>
+      )}
+    </>
+  );
+}
 
-        {showEdgeLengths && (
-          <>
-            <Text
-              position={[0, 0.03, sz / 2 + 0.16]}
-              rotation={[-Math.PI / 2, 0, 0]}
-              fontSize={0.16}
-              color="#0f172a"
-              anchorX="center"
-              anchorY="middle"
-              outlineWidth={0.012}
-              outlineColor="white"
+function FlatFaceTile({
+  face,
+  pose,
+  size,
+  showLabels,
+  showEdgeLengths,
+  highlight,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+}: {
+  face: FaceName;
+  pose: FacePose2D;
+  size: [number, number];
+  showLabels: boolean;
+  showEdgeLengths: boolean;
+  highlight: boolean;
+  onPointerDown?: (event: ThreeEvent<PointerEvent>) => void;
+  onPointerMove?: (event: ThreeEvent<PointerEvent>) => void;
+  onPointerUp?: (event: ThreeEvent<PointerEvent>) => void;
+}) {
+  return (
+    <group position={[pose.x, 0, pose.z]} rotation={[0, quarterTurnToRadians(pose.turn), 0]}>
+      <FaceSurface
+        face={face}
+        size={size}
+        showLabels={showLabels}
+        showEdgeLengths={showEdgeLengths}
+        highlight={highlight}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+      />
+    </group>
+  );
+}
+
+function FoldFaceNode({
+  face,
+  tree,
+  childMap,
+  sizes,
+  showLabels,
+  showEdgeLengths,
+  highlight,
+  onFaceClick,
+  setHingeRef,
+}: {
+  face: FaceName;
+  tree: NetTree;
+  childMap: OrderedChildren;
+  sizes: FaceSizes;
+  showLabels: boolean;
+  showEdgeLengths: boolean;
+  highlight: boolean;
+  onFaceClick: (face: FaceName, event: ThreeEvent<MouseEvent>) => void;
+  setHingeRef: (face: FaceName, node: THREE.Group | null) => void;
+}) {
+  return (
+    <group>
+      <FaceSurface
+        face={face}
+        size={sizes[face]}
+        showLabels={showLabels}
+        showEdgeLengths={showEdgeLengths}
+        highlight={highlight}
+        onClick={(event) => onFaceClick(face, event)}
+      />
+
+      {childMap[face].map((child) => {
+        const placement = getConnectionPlacement(face, child, tree, sizes);
+        if (!placement) {
+          return null;
+        }
+
+        const pivot = getLocalEdgeCenter(sizes[face], placement.parentEdge);
+
+        return (
+          <group key={child} position={[pivot.x, 0, pivot.z]}>
+            <group
+              ref={(node) => {
+                setHingeRef(child, node);
+              }}
             >
-              {`${sx}`}
-            </Text>
-            <Text
-              position={[sx / 2 + 0.16, 0.03, 0]}
-              rotation={[-Math.PI / 2, 0, 0]}
-              fontSize={0.16}
-              color="#0f172a"
-              anchorX="center"
-              anchorY="middle"
-              outlineWidth={0.012}
-              outlineColor="white"
-            >
-              {`${sz}`}
-            </Text>
-          </>
-        )}
-      </group>
+              <group
+                position={[placement.childOffset.x, 0, placement.childOffset.z]}
+                rotation={[0, quarterTurnToRadians(placement.turn), 0]}
+              >
+                <FoldFaceNode
+                  face={child}
+                  tree={tree}
+                  childMap={childMap}
+                  sizes={sizes}
+                  showLabels={showLabels}
+                  showEdgeLengths={showEdgeLengths}
+                  highlight={false}
+                  onFaceClick={onFaceClick}
+                  setHingeRef={setHingeRef}
+                />
+              </group>
+            </group>
+          </group>
+        );
+      })}
     </group>
   );
 }
@@ -621,37 +1065,26 @@ function Scene({
 }) {
   const faceSizes = useMemo(() => getFaceSizes(dimensions), [dimensions]);
   const initialProblem = useMemo(() => generateRandomProblem(dimensions), [dimensions]);
-  const [layout, setLayout] = useState<LayoutState>(initialProblem.layout);
-  const [connections, setConnections] = useState<DualGraphState>(initialProblem.graph);
+  const rootPose = initialProblem.rootPose;
+  const [tree, setTree] = useState<NetTree>(initialProblem.tree);
+  const [dragState, setDragState] = useState<DragState | null>(null);
 
-  const layoutRef = useRef(layout);
-  const connectionsRef = useRef(connections);
-  const dragRef = useRef<DragState | null>(null);
+  const dragStateRef = useRef<DragState | null>(null);
   const foldStatesRef = useRef(createInitialFoldStates());
-  const foldGroupRefs = useRef<Record<FaceName, THREE.Group | null>>({
-    bottom: null,
-    front: null,
-    back: null,
-    left: null,
-    right: null,
-    top: null,
-  });
-  const tempMatricesRef = useRef({
-    pivot: new THREE.Matrix4(),
-    rotate: new THREE.Matrix4(),
-    unpivot: new THREE.Matrix4(),
-    local: new THREE.Matrix4(),
-    identity: new THREE.Matrix4().identity(),
-  });
+  const hingeRefs = useRef<Record<FaceName, THREE.Group | null>>(createFaceRecord(() => null));
   const lastProgressReportRef = useRef({ progress: 0, isAnimating: false });
 
-  useEffect(() => {
-    layoutRef.current = layout;
-  }, [layout]);
+  const flatPoses = useMemo(
+    () => buildFlatPosesFromTree(tree, faceSizes, rootPose) ?? initialProblem.poses,
+    [tree, faceSizes, rootPose, initialProblem.poses]
+  );
 
-  useEffect(() => {
-    connectionsRef.current = connections;
-  }, [connections]);
+  const childMap = useMemo(() => buildChildrenMap(tree), [tree]);
+
+  const updateDragState = useCallback((next: DragState | null) => {
+    dragStateRef.current = next;
+    setDragState(next);
+  }, []);
 
   useEffect(() => {
     onProgressChange?.(0, false);
@@ -659,9 +1092,10 @@ function Scene({
   }, [onProgressChange]);
 
   useEffect(() => {
-    if (!isEditMode) {
-      return;
-    }
+    dragStateRef.current = null;
+    const dragResetId = window.setTimeout(() => {
+      setDragState(null);
+    }, 0);
 
     const foldStates = foldStatesRef.current;
     for (const face of ALL_FACES) {
@@ -670,12 +1104,25 @@ function Scene({
       foldStates[face].to = 0;
       foldStates[face].active = false;
     }
+
+    for (const face of ALL_FACES) {
+      const hinge = hingeRefs.current[face];
+      if (hinge) {
+        hinge.rotation.set(0, 0, 0);
+      }
+    }
+
     onProgressChange?.(0, false);
-  }, [isEditMode, onProgressChange]);
+    lastProgressReportRef.current = { progress: 0, isAnimating: false };
+
+    return () => {
+      window.clearTimeout(dragResetId);
+    };
+  }, [isEditMode, tree, onProgressChange, updateDragState]);
 
   const handlePointerDown = useCallback(
     (face: FaceName, event: ThreeEvent<PointerEvent>) => {
-      if (!isEditMode) {
+      if (!isEditMode || face === tree.root) {
         return;
       }
 
@@ -687,29 +1134,29 @@ function Scene({
         | null;
       target?.setPointerCapture?.(event.pointerId);
 
-      const facePos = layoutRef.current[face];
-      const connectedEdges = getConnectedEdgesForFace(connectionsRef.current, face);
+      const subtree = collectSubtreeFaces(tree, face);
+      const anchor = flatPoses[face];
+      const subtreeOffsets: Partial<Record<FaceName, FaceLayout>> = {};
 
-      if (connectedEdges.length > 0) {
-        setConnections((prev) => {
-          const next = cloneDualGraph(prev);
-          for (const edge of connectedEdges) {
-            setDualConnection(next, face, edge, false);
-          }
-          connectionsRef.current = next;
-          return next;
-        });
+      for (const subtreeFace of subtree) {
+        subtreeOffsets[subtreeFace] = {
+          x: flatPoses[subtreeFace].x - anchor.x,
+          z: flatPoses[subtreeFace].z - anchor.z,
+        };
       }
 
-      dragRef.current = {
+      updateDragState({
         face,
         pointerId: event.pointerId,
-        offsetX: facePos.x - event.point.x,
-        offsetZ: facePos.z - event.point.z,
-        snapEdge: null,
-      };
+        offsetX: anchor.x - event.point.x,
+        offsetZ: anchor.z - event.point.z,
+        subtree,
+        subtreeOffsets,
+        previewPoses: flatPoses,
+        snapTree: null,
+      });
     },
-    [isEditMode]
+    [flatPoses, isEditMode, tree, updateDragState]
   );
 
   const handlePointerMove = useCallback(
@@ -718,37 +1165,35 @@ function Scene({
         return;
       }
 
-      const drag = dragRef.current;
+      const drag = dragStateRef.current;
       if (!drag || drag.face !== face || drag.pointerId !== event.pointerId) {
         return;
       }
 
       event.stopPropagation();
 
-      const proposed = {
+      const proposedRootPos = {
         x: event.point.x + drag.offsetX,
         z: event.point.z + drag.offsetZ,
       };
 
-      const snap = findSnapCandidate(face, proposed, layoutRef.current, connectionsRef.current, faceSizes);
-      const nextPos = snap ? snap.target : proposed;
+      const translated = getPreviewPosesByTranslation(
+        flatPoses,
+        drag.subtree,
+        drag.subtreeOffsets,
+        face,
+        proposedRootPos
+      );
 
-      if (!canPlaceWithoutOverlap(face, nextPos, layoutRef.current, faceSizes)) {
-        return;
-      }
+      const snap = findSnapCandidate(face, proposedRootPos, tree, faceSizes, rootPose, drag.subtree);
 
-      drag.snapEdge = snap ? snap.edge : null;
-
-      setLayout((prev) => {
-        const next = {
-          ...prev,
-          [face]: nextPos,
-        };
-        layoutRef.current = next;
-        return next;
+      updateDragState({
+        ...drag,
+        previewPoses: snap ? snap.poses : translated,
+        snapTree: snap ? snap.tree : null,
       });
     },
-    [isEditMode, faceSizes]
+    [faceSizes, flatPoses, isEditMode, rootPose, tree, updateDragState]
   );
 
   const handlePointerUp = useCallback(
@@ -757,7 +1202,7 @@ function Scene({
         return;
       }
 
-      const drag = dragRef.current;
+      const drag = dragStateRef.current;
       if (!drag || drag.face !== face || drag.pointerId !== event.pointerId) {
         return;
       }
@@ -770,31 +1215,22 @@ function Scene({
         | null;
       target?.releasePointerCapture?.(event.pointerId);
 
-      if (drag.snapEdge) {
-        setConnections((prev) => {
-          const next = cloneDualGraph(prev);
-          setDualConnection(next, face, drag.snapEdge!, true);
-          connectionsRef.current = next;
-          return next;
-        });
+      if (drag.snapTree) {
+        setTree(drag.snapTree);
       }
 
-      dragRef.current = null;
+      updateDragState(null);
     },
-    [isEditMode]
+    [isEditMode, updateDragState]
   );
 
   const handleFaceClick = useCallback(
     (face: FaceName, event: ThreeEvent<MouseEvent>) => {
-      if (isEditMode) {
+      if (isEditMode || face === tree.root) {
         return;
       }
 
       event.stopPropagation();
-      const connected = getConnectedEdgesForFace(connectionsRef.current, face);
-      if (connected.length === 0) {
-        return;
-      }
 
       const state = foldStatesRef.current[face];
       const isOpen = state.active ? state.to > 0.5 : state.progress > 0.5;
@@ -803,32 +1239,29 @@ function Scene({
       state.startTime = performance.now();
       state.active = true;
     },
-    [isEditMode]
+    [isEditMode, tree.root]
   );
 
-  useFrame(() => {
-    const now = performance.now();
-    const foldStates = foldStatesRef.current;
-    const temp = tempMatricesRef.current;
-    const bases: Record<FaceName, ReturnType<typeof getFoldBasis> | null> = {
-      bottom: null,
-      front: null,
-      back: null,
-      left: null,
-      right: null,
-      top: null,
-    };
+  const setHingeRef = useCallback((face: FaceName, node: THREE.Group | null) => {
+    hingeRefs.current[face] = node;
+  }, []);
 
-    for (const face of ALL_FACES) {
-      const connected = getConnectedEdgesForFace(connectionsRef.current, face);
-      const edge = connected[0] ?? null;
-      bases[face] = edge ? getFoldBasis(faceSizes[face], edge) : null;
+  useFrame(() => {
+    if (isEditMode) {
+      return;
     }
 
+    const now = performance.now();
+    const foldStates = foldStatesRef.current;
     let anyAnimating = false;
     let sum = 0;
+    let count = 0;
 
     for (const face of ALL_FACES) {
+      if (face === tree.root) {
+        continue;
+      }
+
       const state = foldStates[face];
       if (state.active) {
         const elapsed = now - state.startTime;
@@ -843,38 +1276,28 @@ function Scene({
         }
       }
 
-      const basis = bases[face];
-      const group = foldGroupRefs.current[face];
-      if (!group) {
-        sum += state.progress;
-        continue;
+      const edge = tree.edgeToParent[face];
+      const parent = edge ? ADJACENCY[face][edge] : null;
+      const placement = parent ? getConnectionPlacement(parent, face, tree, faceSizes) : null;
+      const hinge = hingeRefs.current[face];
+      if (placement && hinge) {
+        const angle = placement.closeAngle * state.progress;
+        hinge.rotation.set(placement.axis === "x" ? angle : 0, 0, placement.axis === "z" ? angle : 0);
       }
 
-      if (!basis || state.progress < 1e-5) {
-        group.matrix.copy(temp.identity);
-        group.matrixWorldNeedsUpdate = true;
-        sum += 0;
-        continue;
-      }
-
-      const angle = basis.openAngle * state.progress;
-      temp.pivot.makeTranslation(basis.pivot.x, basis.pivot.y, basis.pivot.z);
-      temp.rotate.makeRotationAxis(basis.axis, angle);
-      temp.unpivot.makeTranslation(-basis.pivot.x, -basis.pivot.y, -basis.pivot.z);
-      temp.local.copy(temp.pivot).multiply(temp.rotate).multiply(temp.unpivot);
-
-      group.matrix.copy(temp.local);
-      group.matrixWorldNeedsUpdate = true;
       sum += state.progress;
+      count += 1;
     }
 
-    const avg = sum / ALL_FACES.length;
+    const avg = count > 0 ? sum / count : 0;
     const prev = lastProgressReportRef.current;
     if (Math.abs(prev.progress - avg) > 1e-4 || prev.isAnimating !== anyAnimating) {
       lastProgressReportRef.current = { progress: avg, isAnimating: anyAnimating };
       onProgressChange?.(avg, anyAnimating);
     }
   });
+
+  const displayPoses = dragState?.previewPoses ?? flatPoses;
 
   return (
     <>
@@ -884,24 +1307,36 @@ function Scene({
 
       <gridHelper args={[24, 24, "#94a3b8", "#cbd5e1"]} position={[0, -0.02, 0]} />
 
-      {ALL_FACES.map((face) => (
-        <FaceTile
-          key={face}
-          face={face}
-          size={faceSizes[face]}
-          position={layout[face]}
-          showLabels={showLabels}
-          showEdgeLengths={showEdgeLengths}
-          isEditMode={isEditMode}
-          setFoldRef={(node) => {
-            foldGroupRefs.current[face] = node;
-          }}
-          onClick={(event) => handleFaceClick(face, event)}
-          onPointerDown={(event) => handlePointerDown(face, event)}
-          onPointerMove={(event) => handlePointerMove(face, event)}
-          onPointerUp={(event) => handlePointerUp(face, event)}
-        />
-      ))}
+      {isEditMode ? (
+        ALL_FACES.map((face) => (
+          <FlatFaceTile
+            key={face}
+            face={face}
+            pose={displayPoses[face]}
+            size={faceSizes[face]}
+            showLabels={showLabels}
+            showEdgeLengths={showEdgeLengths}
+            highlight={face !== tree.root}
+            onPointerDown={face === tree.root ? undefined : (event) => handlePointerDown(face, event)}
+            onPointerMove={face === tree.root ? undefined : (event) => handlePointerMove(face, event)}
+            onPointerUp={face === tree.root ? undefined : (event) => handlePointerUp(face, event)}
+          />
+        ))
+      ) : (
+        <group position={[rootPose.x, 0, rootPose.z]} rotation={[0, quarterTurnToRadians(rootPose.turn), 0]}>
+          <FoldFaceNode
+            face={tree.root}
+            tree={tree}
+            childMap={childMap}
+            sizes={faceSizes}
+            showLabels={showLabels}
+            showEdgeLengths={showEdgeLengths}
+            highlight={false}
+            onFaceClick={handleFaceClick}
+            setHingeRef={setHingeRef}
+          />
+        </group>
+      )}
 
       <OrbitControls
         enableRotate={!isEditMode}
