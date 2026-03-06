@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useState, useCallback } from "react";
+import { useState } from "react";
 import type { CSSProperties } from "react";
 import type { BoxDimensions } from "@/components/BoxScene";
 
@@ -18,8 +18,6 @@ const PRESETS: { label: string; dims: BoxDimensions }[] = [
   { label: "直方体②", dims: { width: 4, height: 2, depth: 1 } },
   { label: "直方体③", dims: { width: 2, height: 3, depth: 2.5 } },
 ];
-
-const SLIDER_STYLE = { "--slider-color": "#f97316" } as CSSProperties;
 
 function SizeSlider({
   label,
@@ -63,42 +61,6 @@ export default function Home() {
   const [dims, setDims] = useState<BoxDimensions>({ width: 2, height: 2, depth: 2 });
   const [showLabels, setShowLabels] = useState(true);
   const [showEdgeLengths, setShowEdgeLengths] = useState(true);
-
-  // BoxSceneへ渡す制御値（アニメーションはBoxScene内のuseFrameで動く）
-  const [targetProgress, setTargetProgress] = useState(0);
-  const [manualProgress, setManualProgress] = useState<number | null>(null);
-
-  // UI表示用（BoxSceneの進捗通知に追従）
-  const [displayProgress, setDisplayProgress] = useState(0);
-  const [displayAnimating, setDisplayAnimating] = useState(false);
-  const [sliderDisplay, setSliderDisplay] = useState(0);
-
-  const handleProgressChange = useCallback((p: number, isAnimating: boolean) => {
-    setDisplayProgress(p);
-    setDisplayAnimating(isAnimating);
-    setSliderDisplay(Math.round(p * 100));
-  }, []);
-
-  const animateTo = useCallback((target: number) => {
-    setManualProgress(null); // アニメーションモードに切り替え
-    setTargetProgress(target);
-  }, []);
-
-  const handleSliderChange = useCallback((rawValue: number) => {
-    const p = rawValue / 100;
-    setManualProgress(p);
-    setSliderDisplay(rawValue);
-  }, []);
-
-  const handleSliderRelease = useCallback(() => {
-    // スライダーを離したらアニメーションモードに戻す
-    const p = sliderDisplay / 100;
-    setTargetProgress(p);
-    setManualProgress(null);
-  }, [sliderDisplay]);
-
-  const isSolid = !displayAnimating && displayProgress < 0.05;
-  const isNet = !displayAnimating && displayProgress > 0.95;
 
   return (
     <div
@@ -145,25 +107,14 @@ export default function Home() {
         <div className="flex-1 relative min-h-0">
           <BoxScene
             dimensions={dims}
-            targetProgress={targetProgress}
-            manualProgress={manualProgress}
             showLabels={showLabels}
             showEdgeLengths={showEdgeLengths}
-            onProgressChange={handleProgressChange}
           />
 
           {/* 状態インジケーター */}
           <div className="absolute top-3 left-1/2 -translate-x-1/2 pointer-events-none">
-            <div
-              className={`px-4 py-1.5 rounded-full text-sm font-bold shadow-md transition-all ${
-                isNet
-                  ? "bg-green-500 text-white"
-                  : isSolid
-                  ? "bg-blue-500 text-white"
-                  : "bg-orange-400 text-white"
-              }`}
-            >
-              {isNet ? "📄 てんかいず" : isSolid ? "📦 りったい" : "✨ へんかちゅう..."}
+            <div className="px-4 py-1.5 rounded-full text-sm font-bold shadow-md transition-all bg-green-500 text-white">
+              📄 てんかいず れんしゅう
             </div>
           </div>
 
@@ -177,49 +128,12 @@ export default function Home() {
 
         {/* サイドパネル */}
         <div className="w-64 sm:w-72 bg-white/90 backdrop-blur shadow-xl flex flex-col overflow-y-auto flex-shrink-0">
-          {/* 展開/折りたたみボタン */}
+          {/* 練習モード案内 */}
           <div className="p-4 border-b">
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                onClick={() => animateTo(0)}
-                className={`py-3 rounded-2xl text-sm font-black border-2 transition-all active:scale-95 ${
-                  isSolid
-                    ? "bg-blue-500 text-white border-blue-600 shadow-lg"
-                    : "bg-white text-blue-500 border-blue-300 hover:bg-blue-50"
-                }`}
-              >
-                📦
-                <br />
-                りったい
-              </button>
-              <button
-                onClick={() => animateTo(1)}
-                className={`py-3 rounded-2xl text-sm font-black border-2 transition-all active:scale-95 ${
-                  isNet
-                    ? "bg-green-500 text-white border-green-600 shadow-lg"
-                    : "bg-white text-green-500 border-green-300 hover:bg-green-50"
-                }`}
-              >
-                📄
-                <br />
-                てんかいず
-              </button>
-            </div>
-
-            {/* スライダーで手動操作 */}
-            <div className="mt-3">
-              <p className="text-xs text-gray-500 mb-1 text-center">↓ じぶんで動かしてみよう</p>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={sliderDisplay}
-                onChange={(e) => handleSliderChange(Number(e.target.value))}
-                onPointerUp={handleSliderRelease}
-                onTouchEnd={handleSliderRelease}
-                className="progress-slider w-full"
-                style={SLIDER_STYLE}
-              />
+            <div className="rounded-2xl border-2 border-sky-200 bg-sky-50 px-3 py-3 text-sm font-bold text-sky-900">
+              右下の「つぎのもんだい」で
+              <br />
+              てんかいずがランダムに変わるよ
             </div>
           </div>
 

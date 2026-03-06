@@ -19,6 +19,9 @@
   "mounts": [
     "source=${localEnv:HOME}/.claude,target=/home/node/.claude,type=bind,consistency=cached"
   ],
+  "containerEnv": {
+    "CODEX_HOME": "${containerWorkspaceFolder}/.codex"
+  },
 
   // Forward Next.js dev server
   "forwardPorts": [3000],
